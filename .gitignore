@@ -1,0 +1,13 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Generated datasets & checkpoints (regenerated in ~2s via generate_data.py)
+data/*.pt
+checkpoints/
+outputs/
+
+# Local scratch test files
+1.png
+MiniSigTest.py
