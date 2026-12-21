@@ -196,9 +196,21 @@ def build_paligemma_attention_mask(
         attn_mask: (B, 1, T, T) bool 张量，True = 允许 attend，False = 屏蔽。
                    （设备应与 prefix_lens / pad_mask 一致）
     """
-    
-    raise NotImplementedError("TODO 2: 请实现 build_paligemma_attention_mask")
-
+    # 创建一个nxn的矩阵
+    causal_mask = torch.tril(torch.ones((total_len, total_len), dtype=torch.bool, device=prefix_lens.device))
+    # 复制到每一个批次
+    causal_mask = causal_mask.unsqueeze(0).repeat(prefix_lens.shape[0], 1, 1)
+    # 给图文的位置全部设置为True（可以互相看）
+    for b in range (prefix_lens.shape[0]):
+        p = int(prefix_lens[b])
+        causal_mask[b, :p, :p] = True
+    # 给pad的位置弄成False
+    if pad_mask is not None:
+        pad_mask = pad_mask.bool().unsqueeze(1)
+        causal_mask = causal_mask & ~pad_mask
+    # 补齐多头
+    causal_mask = causal_mask.unsqueeze(1)
+    return causal_mask
 
 def compute_vlm_loss(
     logits: torch.Tensor,
@@ -238,9 +250,27 @@ def compute_vlm_loss(
     返回:
         loss: 标量 float 张量，shape == ()
     """
-    raise NotImplementedError("TODO 3: 请实现 compute_vlm_loss")
+    input_clone = input_ids.clone()
+    B = input_clone.shape[0]
+    for b in range(B):
+        # 把题干的位置设置成-100，不计算损失
+        input_clone[b, :text_prefix_lens[b]] = -100
+    # 把pad位置弄成100
+    input_clone[input_clone == pad_id] = -100 
+    
+    input_vis = torch.full((input_clone.shape[0], num_vis_tokens), -100, dtype=input_ids.dtype, device=input_ids.device)
 
+    input_clone = torch.cat([input_vis, input_clone], dim=1)
 
+    logits = logits[:,:-1,:]
+    input_clone = input_clone[:,1:]
+    
+    logits = logits.reshape(-1, logits.shape[2])
+    input_clone = input_clone.reshape(-1)
+    loss = F.cross_entropy(logits, input_clone, ignore_index=-100)
+    return loss
+
+    
 class MiniPaliGemma(nn.Module):
     """缩微版 PaliGemma + π0.5 左半边（视觉编码 + 多模态投影 + 4 层 Mini-Gemma）。"""
 
