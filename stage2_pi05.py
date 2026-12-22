@@ -212,6 +212,51 @@ class JointExpertBlock(nn.Module):
         返回:
           (x_vlm_out, x_act_out)
         """
+        B, T_vlm, d_vlm = x_vlm.shape
+        # 当前的形状是(B, T_vlm, 3 * attn_dim) T对应的是Token的数量
+        vlm_qkv = self.vlm_qkv(self.vlm_norm1(x_vlm))
+        # 当前的形状是(B, T_vlm, attn_dim)
+        vlm_qkv = torch.chunk(vlm_qkv, chunks=3, dim=-1)
+        # 拆分注意力头
+        q_v, k_v, v_v = [t.reshape(B, T_vlm, self.n_heads, self.head_dim).transpose(1, 2)
+                         for t in vlm_qkv]
+        if x_act is not None:
+            _, H, d_act = x_act.shape
+            # 当前的大小是(B, H, d_act) H是要动作块的长度 d_act是隐藏的大小
+            act_qkv = self.act_qkv(self.act_norm1(x_act))
+            act_qkv = torch.chunk(act_qkv, chunks=3, dim=-1)
+            q_a, k_a, v_a = [t.reshape(B, H, self.n_heads, self.head_dim).transpose(1, 2)
+                         for t in act_qkv]
+            # 以下东西的大小都是(B,n_heads,H+T_vlm,head_dim)
+            q = torch.cat([q_v, q_a], dim=2)
+            k = torch.cat([k_v, k_a], dim=2)
+            v = torch.cat([v_v, v_a], dim=2)
+        else:
+            q, k, v = q_v, k_v, v_v
+
+        scores = torch.matmul(q, k.transpose(-2, -1))/math.sqrt(self.head_dim)
+        # 这个函数的用法是把True的位置标记成函数的第二个数值
+        scores = scores.masked_fill(~attn_mask, float("-inf"))
+        weights = torch.softmax(scores, dim=-1)
+        # 把nan换成0，防止梯度爆炸
+        weights = torch.nan_to_num(weights, nan=0.0)
+        # 当前的大小是(B,n_head,H+T_vlm,head_dim)
+        out = torch.matmul(weights, v)
+
+
+
+
+
+        
+
+
+
+        
+
+
+
+
+        
         raise NotImplementedError("TODO 2: 请实现 JointExpertBlock.forward")
 
 
