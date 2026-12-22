@@ -242,23 +242,30 @@ class JointExpertBlock(nn.Module):
         weights = torch.nan_to_num(weights, nan=0.0)
         # 当前的大小是(B,n_head,H+T_vlm,head_dim)
         out = torch.matmul(weights, v)
-
-
-
-
-
-        
-
-
-
-        
-
-
-
-
-        
-        raise NotImplementedError("TODO 2: 请实现 JointExpertBlock.forward")
-
+        # 回到原来的大小
+        # out_v的大小是(B,n_head,T_vlm,head_dim)
+        # out_a的大小是(B,n_head,H,head_dim)
+        if x_act is not None:
+            out_v, out_a = torch.split(out, [T_vlm, H], dim=-2)
+            # out_v的大小是(B,T_vlm,attn_dim)
+            # out_a的大小是(B,H,attn_dim)
+            out_v = out_v.transpose(1,2).reshape(B, T_vlm, self.attn_dim)
+            out_a = out_a.transpose(1,2).reshape(B, H, self.attn_dim)
+            # 做残差 当前的大小是
+            # x_vlm的大小是(B,T_vlm,d_vlm)
+            # x_act的大小是(B,H,d_act)
+            x_vlm = x_vlm + self.vlm_out_proj(out_v)
+            x_act = x_act + self.act_out_proj(out_a)
+            # x_vlm的大小是(B,T_vlm,d_vlm)
+            # x_act的大小是(B,H,d_act)
+            out_vlm = x_vlm + self.vlm_mlp(self.vlm_norm2(x_vlm))
+            out_act = x_act + self.act_mlp(self.act_norm2(x_act))
+            return out_vlm, out_act
+        else:
+            out_v = out.transpose(1,2).reshape(B, T_vlm, self.attn_dim)
+            x_vlm = x_vlm + self.vlm_out_proj(out_v)
+            out_vlm = x_vlm + self.vlm_mlp(self.vlm_norm2(x_vlm))
+            return (out_vlm, None)
 
 class MiniPi05(nn.Module):
     """完整缩微版 π0 / π0.5（左 PaliGemma VLM + 右 Flow Matching Action Expert）。"""
@@ -404,8 +411,19 @@ def compute_pi05_loss(
     返回:
       (total_loss, ce_loss, fm_loss) 三个标量张量。
     """
-    raise NotImplementedError("TODO 3: 请实现 compute_pi05_loss")
-
+    B = input_ids.shape[0]
+    device = images.device
+    if tau is None:
+        tau = torch.rand((B, 1, 1), device=device, dtype=torch.float32)
+    if noise is None:
+        noise = torch.randn_like(gt_actions, device=device, dtype=torch.float32)
+    noisy_action = tau * gt_actions + (1-tau) * noise
+    u = noise - gt_actions
+    vlm_logits, pred_v = model(images, input_ids,text_prefix_lens, noisy_action, tau)
+    ce_loss = compute_vlm_loss(vlm_logits, input_ids, model.cfg.num_vis_tokens, text_prefix_lens, pad_id)
+    fm_loss = F.mse_loss(pred_v, u)
+    total_loss = ce_loss + alpha * fm_loss
+    return (total_loss, ce_loss, fm_loss)
 
 @torch.no_grad()
 def sample_actions_flow_matching(
@@ -436,4 +454,13 @@ def sample_actions_flow_matching(
     返回:
       actions: (B, H, d) 连续动作块。
     """
-    raise NotImplementedError("TODO 4: 请实现 sample_actions_flow_matching")
+    B = images.shape[0]
+    if init_noise is None:
+        init_noise = torch.randn((B, model.cfg.chunk_size, model.cfg.action_dim), device=images.device, dtype=torch.float32)
+    dt = 1.0 / num_steps
+    x = init_noise.clone()
+    for k in range(num_steps):
+        tau = torch.full((B, 1, 1), k * dt, device=images.device, dtype=torch.float32)
+        _, pred_v = model(images, input_ids,text_prefix_lens, x, tau)
+        x = x - dt * pred_v
+    return x

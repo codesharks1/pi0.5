@@ -255,13 +255,14 @@ def compute_vlm_loss(
     for b in range(B):
         # 把题干的位置设置成-100，不计算损失
         input_clone[b, :text_prefix_lens[b]] = -100
-    # 把pad位置弄成100
+    # 把pad位置弄成-100
     input_clone[input_clone == pad_id] = -100 
-    
+    # 把图拼接到文本前面，方便错位算
     input_vis = torch.full((input_clone.shape[0], num_vis_tokens), -100, dtype=input_ids.dtype, device=input_ids.device)
 
     input_clone = torch.cat([input_vis, input_clone], dim=1)
-
+    # 错位对齐，logits不要最后一个
+    # input不要第一个
     logits = logits[:,:-1,:]
     input_clone = input_clone[:,1:]
     
