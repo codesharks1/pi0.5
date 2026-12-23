@@ -86,7 +86,13 @@ def compute_mse_action_loss(
     返回:
       (total_loss, ce_loss, act_loss) 三个标量张量（注意顺序别又写反啦哈哈！）。
     """
-    raise NotImplementedError("TODO A1: 请实现 compute_mse_action_loss")
+    zero_action = torch.zeros_like(gt_actions, device=images.device, dtype=torch.float32)
+    zero_tau = torch.full((images.shape[0], 1, 1), 0.0, device=images.device, dtype=torch.float)
+    vlm_logits, pred_action = model(images, input_ids, text_prefix_lens, noisy_actions=zero_action, tau=zero_tau)
+    ce_loss = compute_vlm_loss(vlm_logits, input_ids, model.cfg.num_vis_tokens, text_prefix_lens, pad_id=pad_id)
+    act_loss = F.mse_loss(pred_action, gt_actions)
+    total_loss = ce_loss + alpha * act_loss
+    return (total_loss, ce_loss, act_loss)
 
 
 def train_one_epoch(
@@ -135,8 +141,25 @@ def train_one_epoch(
     返回:
       (avg_ce_loss, avg_act_loss): Tuple[float, float]
     """
-    raise NotImplementedError("TODO A2: 请实现 train_one_epoch")
-
+    model.train()
+    total_ce, total_act, num_batches = 0.0, 0.0, 0
+    for imgs, ids, p_lens, acts in train_loader:
+        imgs, ids, p_lens, acts = (t.to(device) for t in (imgs, ids, p_lens, acts))
+        optimizer.zero_grad(set_to_none=True)
+        if mode == "fm":
+            total_loss, ce_loss, act_loss = compute_pi05_loss(model, imgs, ids, p_lens, acts, alpha, pad_id)
+        elif mode == "mse":
+            total_loss, ce_loss, act_loss = compute_mse_action_loss(model, imgs, ids, p_lens, acts, alpha, pad_id)
+        else:
+            raise ValueError(f"未知的mode: {mode}")
+        total_loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        optimizer.step()
+        total_ce += float(ce_loss.item())
+        total_act += float(act_loss.item())
+        num_batches += 1
+    num_batches = max(1, num_batches)
+    return (total_ce/num_batches, total_act/num_batches)           
 
 # ============================================================================
 # 关卡 B：两阶段分层推理外循环（左侧自回归大脑 + 右侧闭环滚动小脑）
@@ -187,9 +210,27 @@ def my_generate_subtask(
     返回:
       generated: List[int]
     """
-    raise NotImplementedError("TODO B1: 请实现 my_generate_subtask")
-
-
+    model.eval()
+    device = next(model.parameters()).device
+    if image.dim() == 3:
+        image = image.unsqueeze(0)
+    image = image.to(device)
+    cur_ids = list(prefix_ids)
+    p_len = torch.tensor([len(prefix_ids)], device=device, dtype=torch.long)
+    generated: List[int] = []
+    # ids_t的大小是[1, prefix_ids]
+    ids_t = torch.tensor(cur_ids, device=device, dtype=torch.long).unsqueeze(0)
+    for _ in range(max_new_tokens):  
+      logits, _ = model(image, ids_t, p_len)
+      # next_id直接就是一个数字
+      next_id = logits[0,-1,:].argmax(dim=-1).item()
+      if next_id != eos_id:
+          generated.append(next_id)
+          t = torch.tensor([next_id], device=device, dtype=torch.long).unsqueeze(0)
+          ids_t = torch.cat([ids_t, t], dim=-1)
+      else:
+          break
+    return generated
 @torch.no_grad()
 def my_run_closed_loop_episode(
     model: MiniPi05,
@@ -261,9 +302,51 @@ def my_run_closed_loop_episode(
     返回:
       (success, step_count, frames): Tuple[bool, int, List[Image.Image]]
     """
-    raise NotImplementedError("TODO B2: 请实现 my_run_closed_loop_episode")
-
-
+    model.eval()
+    env = ContinuousDesktopEnv(seed=seed)
+    frames : List[Image.Image] = []
+    step_count = 0
+    while(step_count < max_steps):
+      # 大小是(1,3,64,64)
+      image_t = torch.from_numpy(env.render_chw_float()).unsqueeze(0).to(device)
+      # 构建prefix prefix包括上层指令+机器人的state
+      prefix_str = f"hl clean table {env.get_state_text()}"
+      # encode成id
+      prefix_ids = tok.encode_prefix_for_infer(prefix_str)
+      # 先走一边模型,生成子任务
+      sub_task_ids = my_generate_subtask(model, image_t, prefix_ids, eos_id=tok.eos_id, max_new_tokens=6)
+      subtask_str = tok.decode(sub_task_ids)
+      # full_ids是prefix+suffix的总大小,p_len是prefix的大小
+      full_ids, p_len = tok.encode_pair(prefix_str, subtask_str, max_text_len= 24)
+      ids_t = torch.tensor([full_ids], dtype=torch.long, device=device)
+      p_len_t = torch.tensor([p_len], dtype=torch.long, device=device)
+      if mode == "fm":
+          # action的大小是(B,H,d)
+          pred_chunk = sample_actions_flow_matching(model, image_t, ids_t, p_len_t, num_steps=num_denoise_steps)
+          pred_chunk = pred_chunk.detach().cpu().numpy()[0]
+      elif mode == "mse":
+          action = torch.full((1, model.cfg.chunk_size, model.cfg.action_dim), 0.0, device=device, dtype=torch.float32)
+          tau = torch.full((1, 1, 1), 0.0, device=device, dtype=torch.float32)
+          _, pred_chunk = model(image_t, ids_t, p_len_t, noisy_actions=action, tau=tau)
+          pred_chunk = pred_chunk.detach().cpu().numpy()[0]
+      else:
+          raise ValueError(f"未知 mode: {mode}")  
+      for k in range(exec_horizon):
+          if record:
+              frames.append(make_trajectory_frame(env, step_count, subtask_str, pred_chunk[k:]))
+          _, done = env.step(pred_chunk[k])
+          step_count += 1
+          if done:
+              if record:
+                  frames.append(
+                        make_trajectory_frame(
+                        env, step_count, "subtask done", np.zeros((1, 3)), status=f"SUCCESS!{mode}"
+                        )
+                              )
+              return (True, step_count, frames)
+          if step_count >= max_steps:
+              break
+    return (False, step_count, frames)
 # ============================================================================
 # CLI 入口（搬砖层：串起你亲手写的 TODO A1/A2/B1/B2 直接开训+评测）
 # ============================================================================
