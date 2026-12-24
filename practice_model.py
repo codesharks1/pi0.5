@@ -176,8 +176,13 @@ class MiniSigLIP(nn.Module):
         返回:
             vis_tokens: (B, N_vis, D)
         """
-        raise NotImplementedError("TODO 3: 请实现 MiniSigLIP.patchify_and_embed")
-
+        # 输出的大小是（B，128，8，8）
+        proj = self.patch_proj(images)
+        # 当前的大小是(B, 128, 64)
+        proj = proj.flatten(2)
+        proj = proj.transpose(1,2)
+        return proj + self.vis_pos_embed
+    
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         x = self.patchify_and_embed(images)
         for blk in self.blocks:
@@ -206,8 +211,19 @@ def build_paligemma_attention_mask(
     返回:
         attn_mask:   (B, 1, T, T) bool
     """
-    raise NotImplementedError("TODO 5: 请实现 build_paligemma_attention_mask")
 
+    attn_mask = torch.tril(torch.ones((total_len,total_len),device=prefix_lens.device,dtype=torch.bool))
+    # 当前的大小是(B,T,T)
+    attn_mask = attn_mask.unsqueeze(0).repeat(prefix_lens.shape[0], 1, 1)
+    for b in range(prefix_lens.shape[0]):
+        p = int(prefix_lens[b])
+        attn_mask[b,:p,:p] = True
+    if pad_mask is not None:
+        # 当前的大小是(B,1,T)
+        pad_mask = pad_mask.bool().unsqueeze(1)
+        attn_mask = attn_mask & ~pad_mask
+    attn_mask = attn_mask.unsqueeze(1)
+    return attn_mask
 
 def compute_vlm_loss(
     logits: torch.Tensor,
@@ -270,8 +286,12 @@ class MiniPaliGemma(nn.Module):
         返回:
             x:         (B, N_vis + L_txt, D)
         """
-        raise NotImplementedError("TODO 4: 请实现 MiniPaliGemma.build_multimodal_inputs")
-
+        vis_token = self.vision_encoder(images)
+        # 大小变成了
+        vis_token = self.mm_projector(vis_token)
+        txt_token = self.text_embed(input_ids)
+        x = torch.cat([vis_token, txt_token], dim=1)
+        return x
     def forward(
         self,
         images: torch.Tensor,
