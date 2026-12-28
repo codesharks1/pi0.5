@@ -249,9 +249,24 @@ def compute_vlm_loss(
     返回:
         loss:             标量 float 张量 ()
     """
-    raise NotImplementedError("TODO 7: 请实现 compute_vlm_loss")
-
-
+    image = torch.full((input_ids.shape[0],num_vis_tokens), -100, device=input_ids.device, dtype=input_ids.dtype)
+    # 大小是（B，L_txt）
+    label = input_ids.clone()
+    for b in range(text_prefix_lens.shape[0]):
+        label[b,:text_prefix_lens[b]] = -100
+    label[label == pad_id] = -100
+    label = torch.cat([image, label],dim=1)
+    # 大小是（B，T，V）
+    logits = logits[:,:-1]
+    # 大小是（B，T）
+    label = label[:,1:]
+    # 变成（BxT,V）
+    logits = logits.reshape(-1,logits.shape[2])
+    # 变成（BxT）
+    label = label.reshape(-1)
+    loss = F.cross_entropy(logits, label, ignore_index=-100)
+    return loss
+    
 class MiniPaliGemma(nn.Module):
     """缩微版 PaliGemma + π0.5 左半边。"""
 
@@ -290,7 +305,11 @@ class MiniPaliGemma(nn.Module):
         # 大小变成了
         vis_token = self.mm_projector(vis_token)
         txt_token = self.text_embed(input_ids)
+        # 大小是（B，vis_token+txt_token）
         x = torch.cat([vis_token, txt_token], dim=1)
+        T = x.shape[1]
+        pos_emb = self.llm_pos_embed[:,:T]
+        x = x + pos_emb
         return x
     def forward(
         self,
@@ -317,7 +336,19 @@ class MiniPaliGemma(nn.Module):
         返回:
             logits (B, T, V) 或 (logits, h)
         """
-        raise NotImplementedError("TODO 6: 请实现 MiniPaliGemma.forward")
+        x = self.build_multimodal_inputs(images=images, input_ids=input_ids)
+        vis_pad = torch.zeros((input_ids.shape[0], self.cfg.num_vis_tokens), device=input_ids.device, dtype=torch.bool)
+        txt_pad = input_ids == self.cfg.pad_id
+        pad = torch.cat([vis_pad, txt_pad], dim=1)
+        prefix_len = text_prefix_lens + self.cfg.num_vis_tokens
+        pad_mask = build_paligemma_attention_mask(prefix_len, self.cfg.num_vis_tokens + input_ids.shape[1], pad)
+        for layer in self.llm_blocks:
+            x = layer(x,pad_mask)
+        h = self.llm_norm(x)
+        logits = self.lm_head(h)
+        if return_hidden:
+            return (logits, h)
+        return logits
 
     @torch.no_grad()
     def generate(
