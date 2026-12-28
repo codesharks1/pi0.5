@@ -97,22 +97,7 @@ class MultiHeadAttention(nn.Module):
         返回:
             out:       (B, T, D)
         """
-        B, T, D = x.shape
-        # qkv的大小是(B, T, 3xD)
-        q, k, v = (
-            t.reshape((B, T, self.n_heads, self.head_dim)).transpose(1,2)
-            for t in self.qkv(x).chunk(3, dim=-1)
-        )
-        scores = (q @ k.transpose(-2,-1)) / math.sqrt(self.head_dim)
-        if attn_mask is not None:
-            scores = scores.masked_fill(~attn_mask, float("-inf"))
-        # 大小是(B, n_heads, T, attn_dim)
-        weights = torch.softmax(scores, dim=-1)
-        weights = torch.nan_to_num(weights, nan=0.0)
-        # 大小是(B, n_heads, T, attn_dim)
-        out = (weights @ v).transpose(1,2).reshape((B, T, D))
-        out_proj = self.out_proj(out)
-        return out_proj
+        raise NotImplementedError("TODO 1: 请实现 MultiHeadAttention.forward")
 
 
 
@@ -138,9 +123,7 @@ class TransformerBlock(nn.Module):
         返回:
             out:       (B, T, D)
         """
-        x = x + self.attn(self.norm1(x), attn_mask=attn_mask)
-        out = x + self.mlp(self.norm2(x))
-        return out
+        raise NotImplementedError("TODO 2: 请实现 TransformerBlock.forward")
 
 
 class MiniSigLIP(nn.Module):
@@ -176,12 +159,7 @@ class MiniSigLIP(nn.Module):
         返回:
             vis_tokens: (B, N_vis, D)
         """
-        # 输出的大小是（B，128，8，8）
-        proj = self.patch_proj(images)
-        # 当前的大小是(B, 128, 64)
-        proj = proj.flatten(2)
-        proj = proj.transpose(1,2)
-        return proj + self.vis_pos_embed
+        raise NotImplementedError("TODO 3: 请实现 MiniSigLIP.patchify_and_embed")
     
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         x = self.patchify_and_embed(images)
@@ -211,19 +189,7 @@ def build_paligemma_attention_mask(
     返回:
         attn_mask:   (B, 1, T, T) bool
     """
-
-    attn_mask = torch.tril(torch.ones((total_len,total_len),device=prefix_lens.device,dtype=torch.bool))
-    # 当前的大小是(B,T,T)
-    attn_mask = attn_mask.unsqueeze(0).repeat(prefix_lens.shape[0], 1, 1)
-    for b in range(prefix_lens.shape[0]):
-        p = int(prefix_lens[b])
-        attn_mask[b,:p,:p] = True
-    if pad_mask is not None:
-        # 当前的大小是(B,1,T)
-        pad_mask = pad_mask.bool().unsqueeze(1)
-        attn_mask = attn_mask & ~pad_mask
-    attn_mask = attn_mask.unsqueeze(1)
-    return attn_mask
+    raise NotImplementedError("TODO 5: 请实现 build_paligemma_attention_mask")
 
 def compute_vlm_loss(
     logits: torch.Tensor,
@@ -249,23 +215,7 @@ def compute_vlm_loss(
     返回:
         loss:             标量 float 张量 ()
     """
-    image = torch.full((input_ids.shape[0],num_vis_tokens), -100, device=input_ids.device, dtype=input_ids.dtype)
-    # 大小是（B，L_txt）
-    label = input_ids.clone()
-    for b in range(text_prefix_lens.shape[0]):
-        label[b,:text_prefix_lens[b]] = -100
-    label[label == pad_id] = -100
-    label = torch.cat([image, label],dim=1)
-    # 大小是（B，T，V）
-    logits = logits[:,:-1]
-    # 大小是（B，T）
-    label = label[:,1:]
-    # 变成（BxT,V）
-    logits = logits.reshape(-1,logits.shape[2])
-    # 变成（BxT）
-    label = label.reshape(-1)
-    loss = F.cross_entropy(logits, label, ignore_index=-100)
-    return loss
+    raise NotImplementedError("TODO 7: 请实现 compute_vlm_loss")
     
 class MiniPaliGemma(nn.Module):
     """缩微版 PaliGemma + π0.5 左半边。"""
@@ -301,16 +251,7 @@ class MiniPaliGemma(nn.Module):
         返回:
             x:         (B, N_vis + L_txt, D)
         """
-        vis_token = self.vision_encoder(images)
-        # 大小变成了
-        vis_token = self.mm_projector(vis_token)
-        txt_token = self.text_embed(input_ids)
-        # 大小是（B，vis_token+txt_token）
-        x = torch.cat([vis_token, txt_token], dim=1)
-        T = x.shape[1]
-        pos_emb = self.llm_pos_embed[:,:T]
-        x = x + pos_emb
-        return x
+        raise NotImplementedError("TODO 4: 请实现 MiniPaliGemma.build_multimodal_inputs")
     def forward(
         self,
         images: torch.Tensor,
@@ -336,19 +277,7 @@ class MiniPaliGemma(nn.Module):
         返回:
             logits (B, T, V) 或 (logits, h)
         """
-        x = self.build_multimodal_inputs(images=images, input_ids=input_ids)
-        vis_pad = torch.zeros((input_ids.shape[0], self.cfg.num_vis_tokens), device=input_ids.device, dtype=torch.bool)
-        txt_pad = input_ids == self.cfg.pad_id
-        pad = torch.cat([vis_pad, txt_pad], dim=1)
-        prefix_len = text_prefix_lens + self.cfg.num_vis_tokens
-        pad_mask = build_paligemma_attention_mask(prefix_len, self.cfg.num_vis_tokens + input_ids.shape[1], pad)
-        for layer in self.llm_blocks:
-            x = layer(x,pad_mask)
-        h = self.llm_norm(x)
-        logits = self.lm_head(h)
-        if return_hidden:
-            return (logits, h)
-        return logits
+        raise NotImplementedError("TODO 6: 请实现 MiniPaliGemma.forward")
 
     @torch.no_grad()
     def generate(
